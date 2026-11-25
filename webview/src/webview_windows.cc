@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
+#include <shobjidl.h>
 #include <wincodec.h>
 #include <wrl.h>
 
@@ -18,6 +19,7 @@
 #undef CreateWindow
 
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "uuid.lib")
 #pragma comment(lib, "windowscodecs.lib")
 
 // WebView2 headers
@@ -282,6 +284,55 @@ HRESULT HandleAppResourceRequested(
 }
 
 }  // namespace
+
+// ============================================================================
+// Downloads
+// ============================================================================
+
+// Show the OS save dialog seeded with `suggested_name`. Returns true when the
+// dialog could be shown; `out_path` is empty when the user cancelled. MUST run
+// on the UI thread: it is called from the WebView2 DownloadStarting callback,
+// which is delivered there.
+static bool ShowSaveDialog(HWND parent, const std::wstring& suggested_name,
+                           std::wstring& out_path) {
+  out_path.clear();
+  ComPtr<IFileSaveDialog> dialog;
+  HRESULT hr =
+      CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER,
+                       __uuidof(IFileSaveDialog),
+                       reinterpret_cast<void**>(dialog.GetAddressOf()));
+  if (FAILED(hr) || !dialog) {
+    return false;
+  }
+
+  DWORD options = 0;
+  dialog->GetOptions(&options);
+  dialog->SetOptions(options | FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM |
+                     FOS_NOREADONLYRETURN);
+  // Same title as the Linux chooser; macOS keeps NSSavePanel's default.
+  dialog->SetTitle(L"Save As");
+  if (!suggested_name.empty()) {
+    dialog->SetFileName(suggested_name.c_str());
+  }
+
+  // Cancel returns HRESULT_FROM_WIN32(ERROR_CANCELLED): the dialog was shown,
+  // the user just dismissed it.
+  if (FAILED(dialog->Show(parent))) {
+    return true;
+  }
+
+  ComPtr<IShellItem> item;
+  if (FAILED(dialog->GetResult(&item)) || !item) {
+    return true;
+  }
+  PWSTR chosen = nullptr;
+  if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &chosen)) || !chosen) {
+    return true;
+  }
+  out_path.assign(chosen);
+  CoTaskMemFree(chosen);
+  return true;
+}
 
 // ============================================================================
 // WebView2 Backend
@@ -998,6 +1049,51 @@ void WebView2Backend::OnEnvironmentReady(uint32_t window_id, HWND hwnd,
                     })
                     .Get(),
                 nullptr);
+
+            // Downloads: WebView2's default handling shows its in-app download
+            // UI; a desktop app is expected to ask for a location with the
+            // OS's own save dialog instead. DownloadStarting (ICoreWebView2_4)
+            // lets us suppress the default UI, seed the dialog with WebView2's
+            // suggested name and hand the chosen path back. Dismissing the
+            // dialog cancels the download. On older WebView2 runtimes the
+            // QueryInterface fails and the default handling stays.
+            ComPtr<ICoreWebView2_4> webview4;
+            if (SUCCEEDED(state->webview.As(&webview4))) {
+              webview4->add_DownloadStarting(
+                  Callback<ICoreWebView2DownloadStartingEventHandler>(
+                      [hwnd](ICoreWebView2* sender,
+                             ICoreWebView2DownloadStartingEventArgs* args)
+                          -> HRESULT {
+                        // ResultFilePath is pre-populated with the suggested
+                        // file name in the default download folder.
+                        LPWSTR defaultPath = nullptr;
+                        args->get_ResultFilePath(&defaultPath);
+                        // `download` matches the macOS and Linux fallbacks.
+                        std::wstring suggested =
+                            defaultPath ? PathFindFileNameW(defaultPath)
+                                        : L"download";
+                        if (defaultPath) {
+                          CoTaskMemFree(defaultPath);
+                        }
+
+                        std::wstring path;
+                        if (!ShowSaveDialog(hwnd, suggested, path)) {
+                          // The OS dialog could not be created: fall back to
+                          // WebView2's own download UI rather than dropping the
+                          // download silently.
+                          return S_OK;
+                        }
+                        args->put_Handled(TRUE);
+                        if (path.empty()) {
+                          args->put_Cancel(TRUE);
+                        } else {
+                          args->put_ResultFilePath(path.c_str());
+                        }
+                        return S_OK;
+                      })
+                      .Get(),
+                  nullptr);
+            }
 
             state->webview_ready = true;
 

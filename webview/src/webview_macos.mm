@@ -572,6 +572,108 @@ class MacSchemeExchange : public SchemeExchangeBase {
 
 @end
 
+// Downloads. WKWebView only writes a download when the navigation is turned
+// into one and the host picks a destination, so a page-triggered download (an
+// `<a download>` click, a `Content-Disposition: attachment` response, a blob
+// export) is inert without the delegate methods below. The save panel decides
+// where the bytes go; dismissing it cancels the download. One delegate serves
+// every download (the callbacks carry the WKDownload).
+
+// File name to seed the panel with when the page (or the response) does not
+// suggest one. Matches the Linux and Windows backends.
+static NSString* const kDownloadFallbackName = @"download";
+
+// True when the server asked for a save rather than a display. The engine can
+// render many attachment types (text/plain, images), so `canShowMIMEType`
+// alone would let `Content-Disposition: attachment` replace the page.
+static BOOL LaufeyResponseIsAttachment(NSURLResponse* response) {
+  if (![response isKindOfClass:[NSHTTPURLResponse class]]) {
+    return NO;
+  }
+  NSDictionary* headers = ((NSHTTPURLResponse*)response).allHeaderFields;
+  for (NSString* field in headers) {
+    if (![field isKindOfClass:[NSString class]] ||
+        [field caseInsensitiveCompare:@"content-disposition"] !=
+            NSOrderedSame) {
+      continue;
+    }
+    id raw = headers[field];
+    if (![raw isKindOfClass:[NSString class]]) {
+      continue;
+    }
+    // Only the disposition type counts: `inline; filename="attachment.pdf"`
+    // is not an attachment.
+    NSString* disposition = raw;
+    NSRange separator = [disposition rangeOfString:@";"];
+    if (separator.location != NSNotFound) {
+      disposition = [disposition substringToIndex:separator.location];
+    }
+    NSCharacterSet* whitespace =
+        [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    disposition = [disposition stringByTrimmingCharactersInSet:whitespace];
+    return [disposition caseInsensitiveCompare:@"attachment"] == NSOrderedSame;
+  }
+  return NO;
+}
+
+API_AVAILABLE(macos(11.3))
+@interface LaufeyDownloadDelegate : NSObject <WKDownloadDelegate>
+@end
+
+@implementation LaufeyDownloadDelegate
+
+// Hand the chosen URL to WebKit. NSSavePanel's "Replace" only asks: WKDownload
+// fails instead of overwriting an existing file, so the old file has to go.
+- (void)finishWithURL:(NSURL*)url
+    completionHandler:(void (^)(NSURL* _Nullable))completionHandler {
+  if (url) {
+    NSFileManager* files = [NSFileManager defaultManager];
+    BOOL isDirectory = NO;
+    if ([files fileExistsAtPath:url.path isDirectory:&isDirectory] &&
+        !isDirectory) {
+      [files removeItemAtURL:url error:nil];
+    }
+  }
+  completionHandler(url);
+}
+
+- (void)download:(WKDownload*)download
+    decideDestinationUsingResponse:(NSURLResponse*)response
+                 suggestedFilename:(NSString*)suggestedFilename
+                 completionHandler:
+                     (void (^)(NSURL* _Nullable))completionHandler {
+  NSSavePanel* panel = [NSSavePanel savePanel];
+  panel.nameFieldStringValue =
+      suggestedFilename.length > 0 ? suggestedFilename : kDownloadFallbackName;
+
+  NSWindow* window = download.webView.window;
+  if (window) {
+    [panel beginSheetModalForWindow:window
+                  completionHandler:^(NSModalResponse panelResponse) {
+                    NSURL* url =
+                        panelResponse == NSModalResponseOK ? panel.URL : nil;
+                    [self finishWithURL:url
+                        completionHandler:completionHandler];
+                  }];
+  } else {
+    NSModalResponse panelResponse = [panel runModal];
+    NSURL* url = panelResponse == NSModalResponseOK ? panel.URL : nil;
+    [self finishWithURL:url completionHandler:completionHandler];
+  }
+}
+
+@end
+
+// One delegate for the process: the callbacks carry the WKDownload, so there is
+// no per-window state to keep, and a process-wide instance outlives a window
+// closed while its download is still running.
+API_AVAILABLE(macos(11.3))
+static LaufeyDownloadDelegate* LaufeySharedDownloadDelegate(void) {
+  static LaufeyDownloadDelegate* delegate =
+      [[LaufeyDownloadDelegate alloc] init];
+  return delegate;
+}
+
 @interface LaufeyNavigationDelegate : NSObject <WKNavigationDelegate>
 @property(nonatomic, assign) uint32_t windowId;
 @end
@@ -583,6 +685,57 @@ class MacSchemeExchange : public SchemeExchangeBase {
 - (void)webView:(WKWebView*)webView
     didFinishNavigation:(WKNavigation*)navigation {
   RuntimeLoader::GetInstance()->DispatchPageLoadEvent(self.windowId);
+}
+
+// Downloads are opt-in: the navigation has to be turned into one here or the
+// engine cancels it. `shouldPerformDownload` is set for `<a download>` clicks;
+// a response the engine can't display, or one the server marked as an
+// attachment, is the other entry point. Everything else keeps the default
+// allow path untouched.
+- (void)webView:(WKWebView*)webView
+    decidePolicyForNavigationAction:(WKNavigationAction*)navigationAction
+                    decisionHandler:
+                        (void (^)(WKNavigationActionPolicy))decisionHandler {
+  WKNavigationActionPolicy policy = WKNavigationActionPolicyAllow;
+  if (@available(macOS 11.3, *)) {
+    if (navigationAction.shouldPerformDownload) {
+      policy = WKNavigationActionPolicyDownload;
+    }
+  }
+  decisionHandler(policy);
+}
+
+- (void)webView:(WKWebView*)webView
+    decidePolicyForNavigationResponse:(WKNavigationResponse*)navigationResponse
+                      decisionHandler:(void (^)(WKNavigationResponsePolicy))
+                                          decisionHandler {
+  WKNavigationResponsePolicy policy = WKNavigationResponsePolicyAllow;
+  if (@available(macOS 11.3, *)) {
+    // Main-frame only: a subframe navigating to an attachment keeps the
+    // existing (allow) behavior, as before.
+    BOOL attachment = navigationResponse.isForMainFrame &&
+                      LaufeyResponseIsAttachment(navigationResponse.response);
+    if (!navigationResponse.canShowMIMEType || attachment) {
+      policy = WKNavigationResponsePolicyDownload;
+    }
+  }
+  decisionHandler(policy);
+}
+
+- (void)adoptDownload:(WKDownload*)download API_AVAILABLE(macos(11.3)) {
+  download.delegate = LaufeySharedDownloadDelegate();
+}
+
+- (void)webView:(WKWebView*)webView
+     navigationAction:(WKNavigationAction*)navigationAction
+    didBecomeDownload:(WKDownload*)download API_AVAILABLE(macos(11.3)) {
+  [self adoptDownload:download];
+}
+
+- (void)webView:(WKWebView*)webView
+    navigationResponse:(WKNavigationResponse*)navigationResponse
+     didBecomeDownload:(WKDownload*)download API_AVAILABLE(macos(11.3)) {
+  [self adoptDownload:download];
 }
 
 @end

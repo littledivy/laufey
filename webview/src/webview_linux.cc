@@ -503,6 +503,82 @@ static gboolean on_window_delete_event(GtkWidget* widget, GdkEvent* event,
   return proceed ? FALSE : TRUE;
 }
 
+// --- Downloads --------------------------------------------------------------
+// A webview has no download UI of its own: when a page triggers one (an
+// `<a download>` click, a `Content-Disposition: attachment` response, a blob
+// export) the host is responsible for deciding where the bytes go. Do what a
+// desktop app is expected to do and ask with the platform's save dialog; the
+// download is cancelled if the dialog is dismissed.
+
+// File name to seed the chooser with when the page (or the response) does not
+// suggest one. Matches the macOS and Windows backends.
+static constexpr const char* kDownloadFallbackName = "download";
+
+static gboolean on_download_decide_destination(WebKitDownload* download,
+                                               const gchar* suggested_filename,
+                                               gpointer /*user_data*/) {
+  // Parent the chooser to the window that owns the download so it is
+  // window-modal. The webview may already be gone if the download outlives it,
+  // in which case the chooser is shown app-modal instead.
+  GtkWindow* parent = nullptr;
+  if (WebKitWebView* view = webkit_download_get_web_view(download)) {
+    GtkWidget* toplevel = gtk_widget_get_toplevel(GTK_WIDGET(view));
+    if (GTK_IS_WINDOW(toplevel)) {
+      parent = GTK_WINDOW(toplevel);
+    }
+  }
+
+  // GtkFileChooserNative, not GtkFileChooserDialog: inside a sandbox (Flatpak)
+  // GTK routes it through the xdg-desktop-portal, which shows the desktop's own
+  // chooser and grants the selected path to the sandboxed app. The plain
+  // dialog cannot use a system chooser there and would hand back a path the
+  // engine cannot write.
+  GtkFileChooserNative* chooser = gtk_file_chooser_native_new(
+      "Save As", parent, GTK_FILE_CHOOSER_ACTION_SAVE, "_Save", "_Cancel");
+  gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(chooser),
+                                                 TRUE);
+  gchar* name = nullptr;
+  if (suggested_filename && *suggested_filename) {
+    name = g_path_get_basename(suggested_filename);
+  } else {
+    name = g_strdup(kDownloadFallbackName);
+  }
+  gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(chooser), name);
+  g_free(name);
+
+  if (gtk_native_dialog_run(GTK_NATIVE_DIALOG(chooser)) ==
+      GTK_RESPONSE_ACCEPT) {
+    gchar* path = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(chooser));
+    if (path) {
+      // WebKit refuses to replace an existing file unless told otherwise, and
+      // reads the flag as soon as the destination is set: set it first, or an
+      // overwrite confirmed in the chooser fails the download.
+      webkit_download_set_allow_overwrite(download, TRUE);
+      webkit_download_set_destination(download, path);
+      g_free(path);
+    } else {
+      webkit_download_cancel(download);
+    }
+  } else {
+    webkit_download_cancel(download);
+  }
+  g_object_unref(chooser);
+
+  // Always handled: returning FALSE would fall through to WebKit's default
+  // handler, which saves silently into G_USER_DIRECTORY_DOWNLOAD.
+  return TRUE;
+}
+
+static void on_download_started(WebKitWebContext* /*context*/,
+                                WebKitDownload* download,
+                                gpointer /*user_data*/) {
+  // Pick the destination from `decide-destination`, which carries the server's
+  // suggested filename. Handling it here (rather than letting WebKit handle
+  // it) is what replaces the silent save-to-Downloads default with a dialog.
+  g_signal_connect(download, "decide-destination",
+                   G_CALLBACK(on_download_decide_destination), nullptr);
+}
+
 WebKitGTKBackend::WebKitGTKBackend() {
   g_gtk_backend = this;
 }
@@ -744,6 +820,16 @@ void WebKitGTKBackend::CreateWindowEx(uint32_t window_id, int width, int height,
     g_signal_connect(webview, "load-changed", G_CALLBACK(on_load_changed),
                      GUINT_TO_POINTER(window_id));
     g_signal_connect(webview, "create", G_CALLBACK(on_create), nullptr);
+
+    // Downloads get the platform save dialog (see on_download_started). The
+    // bridge is installed once per WebKit context: every window shares the
+    // default context, and connecting per window would stack one handler (and
+    // one dialog per download) per window.
+    static std::once_flag download_bridge_once;
+    std::call_once(download_bridge_once, [webview] {
+      g_signal_connect(webkit_web_view_get_context(webview), "download-started",
+                       G_CALLBACK(on_download_started), nullptr);
+    });
 
     WebKitSettings* wk_settings = webkit_web_view_get_settings(webview);
     webkit_settings_set_enable_developer_extras(wk_settings, TRUE);

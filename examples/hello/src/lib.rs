@@ -154,6 +154,12 @@ fn hello_main() {
         <button onclick="Laufey.setDockVisible(false)">Hide from Dock</button>
         <button onclick="Laufey.setDockVisible(true)">Show in Dock</button>
     </div>
+    <h2>Downloads</h2>
+    <p>Each of these asks where to save; dismissing the dialog cancels.</p>
+    <div>
+        <button onclick="downloadBlob()">Download a blob</button>
+        <a href="data:text/plain,laufey-download-test" download="laufey-download.txt" style="color: %2300d4ff;">Download a data: URL</a>
+    </div>
     <pre id="output">Click a button to test...</pre>
     <div style="height: 400px;"></div>
     <h2 id="more-info">More info</h2>
@@ -187,6 +193,16 @@ fn hello_main() {
                 const result = await Laufey.unknown();
                 log('unknown: ' + result);
             } catch(e) { log('Error: ' + e.message, true); }
+        }
+        function downloadBlob() {
+            const blob = new Blob(['laufey download test\n'], { type: 'text/plain' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = 'laufey-download.txt';
+            a.click();
+            URL.revokeObjectURL(url);
+            log('download triggered: laufey-download.txt');
         }
         out.innerHTML = 'Ready! Click buttons above.\n';
     </script>
