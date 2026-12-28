@@ -418,8 +418,6 @@ int main(int argc, char* argv[]) {
     static LaufeyAppDelegate* delegate = [[LaufeyAppDelegate alloc] init];
     NSApp.delegate = delegate;
 
-    [NSApp activateIgnoringOtherApps:YES];
-
     // Drive CEF from the main NSRunLoop (external_message_pump). Unlike
     // CefRunMessageLoop(), [NSApp run] also drains the libdispatch main queue.
     [g_pump start];  // begin the steady pump so the runtime starts

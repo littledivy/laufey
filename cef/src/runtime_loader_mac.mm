@@ -23,6 +23,19 @@ extern void EnsureEditMenu(NSMenu* menubar);
 // --- NSWindow Helpers (called from app.cc to avoid Obj-C in cross-platform
 // code) ---
 
+bool ShowNSWindowWithoutActivationIfInactive(void* cef_handle) {
+  if ([NSApp isActive])
+    return false;
+  NSView* view = (__bridge NSView*)cef_handle;
+  NSWindow* window = [view window];
+  if (!window)
+    return true;  // Do not fall back to an activating show in the background.
+  // CEF Show() activates the app on macOS. Ordering the window directly
+  // leaves the current foreground app alone.
+  [window orderFront:nil];
+  return true;
+}
+
 void SetNSWindowResizable(void* cef_handle, bool resizable) {
   NSView* view = (__bridge NSView*)cef_handle;
   NSWindow* nswindow = [view window];
