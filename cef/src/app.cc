@@ -72,7 +72,12 @@ void LaufeyWindowDelegate::OnWindowCreated(CefRefPtr<CefWindow> window) {
 #endif
   }
 
-  window->Show();
+  if (!(flags_ & LAUFEY_WINDOW_FLAG_HIDDEN)) {
+#ifdef __APPLE__
+    if (!ShowNSWindowWithoutActivationIfInactive(handle))
+#endif
+      window->Show();
+  }
   InstallNativeMouseMonitor();
 }
 

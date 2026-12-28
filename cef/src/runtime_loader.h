@@ -506,6 +506,9 @@ void RemoveNativeMouseMonitor();
 // runtime_loader_mac.mm).
 void RegisterNSWindowForCefHandle(void* cef_handle, uint32_t window_id);
 void UnregisterNSWindowForCefHandle(void* cef_handle);
+// Handle a show without activation when the app is in the background.
+// Returns false when the caller should use CEF Show().
+bool ShowNSWindowWithoutActivationIfInactive(void* cef_handle);
 void SetNSWindowResizable(void* cef_handle, bool resizable);
 bool IsNSWindowResizable(void* cef_handle);
 // Overall window opacity in [0.0, 1.0] via NSWindow.alphaValue.

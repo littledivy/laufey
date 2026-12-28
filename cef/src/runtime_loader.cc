@@ -660,7 +660,11 @@ static void Backend_Show(void* data, uint32_t window_id) {
                               if (browser_view) {
                                 auto window = browser_view->GetWindow();
                                 if (window) {
-                                  window->Show();
+#ifdef __APPLE__
+                                  if (!ShowNSWindowWithoutActivationIfInactive(
+                                          window->GetWindowHandle()))
+#endif
+                                    window->Show();
                                 }
                               }
                             },
